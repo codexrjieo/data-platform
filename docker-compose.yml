@@ -1,0 +1,636 @@
+# ══════════════════════════════════════════════════════════════
+#  Data Platform — docker-compose.yml
+#  Author  : Rohit
+#  Version : 2.1 (ELK stack removed)
+#
+#  Services:
+#  ┌─ CORE        Zookeeper · Kafka · Postgres · Redis
+#  ├─ STREAMING   Spark Master · 2 Workers · History Server
+#  ├─ BATCH       Airflow (Webserver + Scheduler + DB)
+#  ├─ MONITORING  Prometheus · Grafana · Alertmanager
+#  │              Kafka/PG/Redis exporters · Node Exporter
+#  └─ TOOLING     Kafka UI · pgAdmin · Redis Commander · Jupyter
+#
+#  Quick start:
+#    cp .env.example .env
+#    docker compose up -d
+#
+#  Start in layers (recommended for 8-16 GB RAM):
+#    docker compose up -d zookeeper kafka kafka-init postgres redis
+#    docker compose up -d spark-master spark-worker-1 spark-worker-2
+#    docker compose up -d airflow-db airflow-init airflow-webserver airflow-scheduler
+#    docker compose up -d prometheus grafana alertmanager
+#    docker compose up -d kafka-ui pgadmin redis-commander jupyter
+#
+#  KEY FIX vs v1:
+#    Kafka now uses TWO listeners:
+#      INTERNAL  kafka:29092  → used by all containers (Spark, Airflow, etc.)
+#      EXTERNAL  localhost:9092 → used by your Python producer on host machine
+# ══════════════════════════════════════════════════════════════
+
+# Reusable Airflow config block (DRY)
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.1-python3.11
+  networks: [platform-net]
+  restart: unless-stopped
+  depends_on:
+    airflow-db:
+      condition: service_healthy
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfdstY=}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-supersecret_platform_2024}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW_CONN_POSTGRES_DEFAULT: postgresql://${POSTGRES_USER:-rohit}:${POSTGRES_PASSWORD:-platform123}@postgres:5432/${POSTGRES_DB:-rideapp}
+    AIRFLOW_CONN_REDIS_DEFAULT: redis://:@redis:6379/0
+    AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+    AIRFLOW_CONN_KAFKA_DEFAULT: kafka://kafka:29092
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/plugins:/opt/airflow/plugins
+    - airflow_logs:/opt/airflow/logs
+    - ./batch:/opt/airflow/batch:ro
+    - delta_lake_data:/opt/airflow/delta
+
+# ─────────────────────────────────────────────────────────────
+networks:
+  platform-net:
+    driver: bridge
+    name: platform-net
+
+volumes:
+  zookeeper_data:
+  zookeeper_log:
+  kafka_data:
+  postgres_data:
+  redis_data:
+  delta_lake_data:
+  spark_logs:
+  airflow_db_data:
+  airflow_logs:
+  prometheus_data:
+  grafana_data:
+  pgadmin_data:
+
+# ══════════════════════════════════════════════════════════════
+services:
+
+  # ╔══════════════════════════════════════════╗
+  # ║  CORE                                    ║
+  # ╚══════════════════════════════════════════╝
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: zookeeper
+    hostname: zookeeper
+    networks: [platform-net]
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 2
+      ZOOKEEPER_MAX_CLIENT_CNXNS: 60
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: kafka
+    hostname: kafka
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_started
+    ports:
+      - "9092:9092"     # host machine access (your Python producer uses this)
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # ── Listener config (most common source of errors) ──────
+      # INTERNAL  = container-to-container  (Spark, Airflow, exporters)
+      # EXTERNAL  = host-to-container       (your producer script)
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      # ── Replication / retention ──────────────────────────────
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 536870912
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # ── JMX for kafka-exporter ───────────────────────────────
+      KAFKA_JMX_PORT: 9101
+      KAFKA_JMX_HOSTNAME: kafka
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # Creates all topics on first startup then exits
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: kafka-init
+    networks: [platform-net]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "=== Creating platform topics ==="
+        BS=kafka:29092
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic ride-events --partitions 3 --replication-factor 1 \
+          --config retention.ms=604800000
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic payment-events --partitions 3 --replication-factor 1 \
+          --config retention.ms=604800000
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic user-events --partitions 3 --replication-factor 1 \
+          --config retention.ms=604800000
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic demand-signals --partitions 3 --replication-factor 1 \
+          --config retention.ms=86400000
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic driver-location --partitions 3 --replication-factor 1 \
+          --config retention.ms=3600000
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic ml-predictions --partitions 1 --replication-factor 1 \
+          --config retention.ms=86400000
+
+        kafka-topics --bootstrap-server $$BS --create --if-not-exists \
+          --topic monitoring-events --partitions 1 --replication-factor 1 \
+          --config retention.ms=86400000
+
+        echo "=== Topics ready ==="
+        kafka-topics --bootstrap-server $$BS --list
+
+  postgres:
+    image: postgres:15.5-alpine
+    container_name: postgres
+    hostname: postgres
+    networks: [platform-net]
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rohit}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-platform123}
+      POSTGRES_DB: ${POSTGRES_DB:-rideapp}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rohit} -d ${POSTGRES_DB:-rideapp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  redis:
+    image: redis:7.2.4-alpine
+    container_name: redis
+    hostname: redis
+    networks: [platform-net]
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+      --appendfsync everysec
+      --save 60 1
+      --loglevel notice
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ╔══════════════════════════════════════════╗
+  # ║  SPARK                                   ║
+  # ╚══════════════════════════════════════════╝
+
+  spark-master:
+    image: apache/spark:3.5.0
+    container_name: spark-master
+    hostname: spark-master
+    networks: [platform-net]
+    restart: unless-stopped
+    user: root
+    ports:
+      - "8080:8080"     # Spark Master UI
+      - "7077:7077"     # Spark submit port
+      - "4040:4040"     # Active job UI
+    environment:
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: "7077"
+      SPARK_MASTER_WEBUI_PORT: "8080"
+      SPARK_DAEMON_MEMORY: 512m
+    command:
+      - "/bin/bash"
+      - "-c"
+      - |
+        mkdir -p /opt/spark/logs /opt/spark/work /opt/spark/delta &&
+        /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master \
+          --host spark-master \
+          --port 7077 \
+          --webui-port 8080
+    volumes:
+      - delta_lake_data:/opt/spark/delta
+      - spark_logs:/opt/spark/logs
+      - ./streaming:/opt/spark/jobs/streaming:ro
+      - ./batch:/opt/spark/jobs/batch:ro
+      - ./ml:/opt/spark/jobs/ml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080 > /dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  spark-worker-1:
+    image: apache/spark:3.5.0
+    container_name: spark-worker-1
+    hostname: spark-worker-1
+    networks: [platform-net]
+    restart: unless-stopped
+    user: root
+    depends_on:
+      spark-master:
+        condition: service_started
+    ports:
+      - "8081:8081"
+    environment:
+      SPARK_WORKER_MEMORY: 1g
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_WEBUI_PORT: "8081"
+    command:
+      - "/bin/bash"
+      - "-c"
+      - |
+        mkdir -p /opt/spark/logs /opt/spark/work &&
+        /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker \
+          --memory 1g \
+          --cores 2 \
+          --webui-port 8081 \
+          spark://spark-master:7077
+    volumes:
+      - delta_lake_data:/opt/spark/delta
+      - spark_logs:/opt/spark/logs
+      - ./streaming:/opt/spark/jobs/streaming:ro
+      - ./batch:/opt/spark/jobs/batch:ro
+
+  spark-worker-2:
+    image: apache/spark:3.5.0
+    container_name: spark-worker-2
+    hostname: spark-worker-2
+    networks: [platform-net]
+    restart: unless-stopped
+    user: root
+    depends_on:
+      spark-master:
+        condition: service_started
+    ports:
+      - "8082:8081"     # host:8082 → container:8081
+    environment:
+      SPARK_WORKER_MEMORY: 1g
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_WEBUI_PORT: "8081"
+    command:
+      - "/bin/bash"
+      - "-c"
+      - |
+        mkdir -p /opt/spark/logs /opt/spark/work &&
+        /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker \
+          --memory 1g \
+          --cores 2 \
+          --webui-port 8081 \
+          spark://spark-master:7077
+    volumes:
+      - delta_lake_data:/opt/spark/delta
+      - spark_logs:/opt/spark/logs
+      - ./batch:/opt/spark/jobs/batch:ro
+
+  spark-history-server:
+    image: apache/spark:3.5.0
+    container_name: spark-history
+    hostname: spark-history
+    networks: [platform-net]
+    restart: unless-stopped
+    user: root
+    depends_on:
+      spark-master:
+        condition: service_started
+    ports:
+      - "18080:18080"
+    environment:
+      SPARK_HISTORY_OPTS: "-Dspark.history.fs.logDirectory=file:///opt/spark/logs/history -Dspark.history.ui.port=18080 -Dspark.history.fs.cleaner.enabled=true"
+    command:
+      - "/bin/bash"
+      - "-c"
+      - |
+        mkdir -p /opt/spark/logs/history &&
+        /opt/spark/bin/spark-class org.apache.spark.deploy.history.HistoryServer
+    volumes:
+      - spark_logs:/opt/spark/logs
+
+  # ╔══════════════════════════════════════════╗
+  # ║  AIRFLOW                                 ║
+  # ╚══════════════════════════════════════════╝
+
+  airflow-db:
+    image: postgres:15.5-alpine
+    container_name: airflow-db
+    hostname: airflow-db
+    networks: [platform-net]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    restart: "no"
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_PASSWORD:-admin123}
+      _AIRFLOW_WWW_USER_FIRSTNAME: Rohit
+      _AIRFLOW_WWW_USER_LASTNAME: Platform
+      _AIRFLOW_WWW_USER_EMAIL: admin@platform.local
+      _AIRFLOW_WWW_USER_ROLE: Admin
+    command: version
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    hostname: airflow-webserver
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8085:8080"     # Airflow UI → http://localhost:8085
+    command: webserver
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health | grep -q healthy"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 60s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    hostname: airflow-scheduler
+    depends_on:
+      airflow-webserver:
+        condition: service_healthy
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname airflow-scheduler"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ╔══════════════════════════════════════════╗
+  # ║  MONITORING                              ║
+  # ╚══════════════════════════════════════════╝
+
+  prometheus:
+    image: prom/prometheus:v2.49.1
+    container_name: prometheus
+    hostname: prometheus
+    networks: [platform-net]
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+      - "--web.enable-admin-api"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy | grep -q Healthy"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  grafana:
+    image: grafana/grafana:10.3.3
+    container_name: grafana
+    hostname: grafana
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    ports:
+      - "3000:3000"     # Grafana → admin / admin123
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin123}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: grafana-clock-panel
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health | grep -q ok"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    hostname: alertmanager
+    networks: [platform-net]
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.7.0
+    container_name: kafka-exporter
+    hostname: kafka-exporter
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9308:9308"
+    command:
+      - "--kafka.server=kafka:29092"  # uses INTERNAL listener
+      - "--web.listen-address=:9308"
+      - "--log.level=warn"
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: postgres-exporter
+    hostname: postgres-exporter
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "9187:9187"
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER:-rohit}:${POSTGRES_PASSWORD:-platform123}@postgres:5432/${POSTGRES_DB:-rideapp}?sslmode=disable"
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.58.0-alpine
+    container_name: redis-exporter
+    hostname: redis-exporter
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "9121:9121"
+    environment:
+      REDIS_ADDR: redis://redis:6379
+
+  # ╔══════════════════════════════════════════╗
+  # ║  TOOLING                                 ║
+  # ╚══════════════════════════════════════════╝
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.1
+    container_name: kafka-ui
+    hostname: kafka-ui
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_started
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: platform-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092   # INTERNAL listener
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      KAFKA_CLUSTERS_0_JMXPORT: 9101
+      DYNAMIC_CONFIG_ENABLED: "true"
+
+  pgadmin:
+    image: dpage/pgadmin4:8.3
+    container_name: pgadmin
+    hostname: pgadmin
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@platform.local}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin123}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./docker/pgadmin/servers.json:/pgadmin4/servers.json:ro
+
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: redis-commander
+    hostname: redis-commander
+    networks: [platform-net]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "8091:8081"
+    environment:
+      REDIS_HOSTS: "platform-redis:redis:6379:0"
+      HTTP_USER: admin
+      HTTP_PASSWORD: admin123
+
+  jupyter:
+    image: jupyter/pyspark-notebook:spark-3.5.0
+    container_name: jupyter
+    hostname: jupyter
+    networks: [platform-net]
+    restart: unless-stopped
+    ports:
+      - "8888:8888"
+    environment:
+      JUPYTER_ENABLE_LAB: "yes"
+      GRANT_SUDO: "yes"
+      SPARK_MASTER: spark://spark-master:7077
+      SPARK_HOME: /opt/spark
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - delta_lake_data:/home/jovyan/delta
+      - ./ml:/home/jovyan/ml:ro
+    command: >
+      start-notebook.sh
+      --NotebookApp.token=''
+      --NotebookApp.password=''
